@@ -1,0 +1,895 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>STAR CHART: VOID SURVEYOR</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; padding: 0; background: #04060f; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #wrap { position: relative; width: 1280px; height: 720px; max-width: 100vw; max-height: 100vh; }
+  canvas { display: block; width: 100%; height: 100%; background: #04060f; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   STAR CHART: VOID SURVEYOR
+   Top-down 2D space exploration. Survey ship, 7 sites to scan,
+   fuel pressure, discovery log, win when the sector is charted.
+   All art is procedural canvas drawing. No network, no assets.
+   ============================================================ */
+
+const W = 1280, H = 720;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+/* ---------------- seeded RNG ---------------- */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const SEED = parseInt(params.get('seed') || '1', 10) || 1;
+const SHOT = params.get('shot') || '';
+const rng = mulberry32(SEED * 2654435761 >>> 0);
+
+/* ---------------- audio (tiny WebAudio bleeps, no files) ---------------- */
+let AC = null;
+function beep(freq, dur, type, vol) {
+  try {
+    if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)();
+    if (AC.state === 'suspended') AC.resume();
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.06, AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001, AC.currentTime + (dur || 0.12));
+    o.connect(g); g.connect(AC.destination);
+    o.start(); o.stop(AC.currentTime + (dur || 0.12));
+  } catch (e) { /* audio is garnish; never break the game */ }
+}
+function sfx(name) {
+  if (SHOT) return; // deterministic screenshots stay silent
+  if (name === 'scan') beep(880, 0.15, 'sine', 0.05);
+  else if (name === 'done') { beep(523, 0.12, 'triangle', 0.07); setTimeout(() => beep(784, 0.2, 'triangle', 0.07), 110); }
+  else if (name === 'pickup') beep(660, 0.1, 'square', 0.04);
+  else if (name === 'warn') beep(220, 0.25, 'sawtooth', 0.05);
+  else if (name === 'win') { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => beep(f, 0.25, 'triangle', 0.07), i * 130)); }
+  else if (name === 'thrust') beep(90, 0.08, 'sawtooth', 0.015);
+}
+
+/* ---------------- world data ---------------- */
+const SITES = [
+  { id: 0, name: 'FROSTBITE',        kind: 'ICE WORLD',        color: '#9fd8ff', dark: '#3d7ea6', r: 46, x: 215, y: 175, reward: 45, flavor: 'Frozen oceans hide microbial mats under 2 km of ice.' },
+  { id: 1, name: 'EMBER PRIME',      kind: 'LAVA WORLD',       color: '#ff7a3c', dark: '#a63d12', r: 42, x: 1065, y: 160, reward: 55, flavor: 'Magma rivers run hotter than a furnace — rich in rare metals.' },
+  { id: 2, name: 'RELIC-9',          kind: 'DERELICT STATION', color: '#c9b8ff', dark: '#6b5aa6', r: 34, x: 1060, y: 520, reward: 60, flavor: 'A silent station. Its logs end mid-sentence, 214 years ago.' },
+  { id: 3, name: 'GARGANTUA',        kind: 'GAS GIANT',        color: '#ffb347', dark: '#a66a1e', r: 62, x: 300, y: 525, reward: 40, flavor: 'Storms wider than worlds swirl in the amber clouds.' },
+  { id: 4, name: 'SHATTERED BELT',   kind: 'ASTEROID FIELD',   color: '#c8c8d4', dark: '#6e6e80', r: 40, x: 640, y: 135, reward: 50, flavor: 'A shattered moon. Every rock is a page of its history.' },
+  { id: 5, name: 'ELDER VAULT',      kind: 'ALIEN RUIN',       color: '#7dffc4', dark: '#2a8a5c', r: 38, x: 885, y: 335, reward: 70, flavor: 'Glyphs pulse faintly. Something here still counts the stars.' },
+  { id: 6, name: 'WHISPER COMET',    kind: 'ICE COMET',        color: '#e8f4ff', dark: '#7d9bb8', r: 26, x: 175, y: 385, reward: 35, flavor: 'The comet sings at 40 kHz. Nobody knows why.' },
+];
+const HOME = { name: 'HELIOS GATE', x: 640, y: 610, r: 30 };
+const MISSION_LIMIT = 600; // 10 minutes
+const SCAN_TIME = 2.6;     // seconds holding still near a site
+const SCAN_RANGE = 78;     // extra distance beyond site radius
+const MAX_FUEL = 100;
+
+/* starfield: 3 parallax layers, seeded */
+const stars = [];
+for (let layer = 0; layer < 3; layer++) {
+  const n = [110, 70, 42][layer];
+  for (let i = 0; i < n; i++) {
+    stars.push({ x: rng() * W, y: rng() * H, r: 0.6 + rng() * (layer + 0.6), layer, tw: rng() * Math.PI * 2, sp: 0.4 + rng() * 1.2 });
+  }
+}
+/* nebula blobs, seeded */
+const nebulae = [];
+const NEB_COLORS = ['rgba(88,60,180,', 'rgba(20,110,140,', 'rgba(160,50,90,', 'rgba(40,90,180,'];
+for (let i = 0; i < 9; i++) {
+  nebulae.push({ x: rng() * W, y: rng() * H, r: 120 + rng() * 190, c: NEB_COLORS[i % NEB_COLORS.length], a: 0.07 + rng() * 0.07 });
+}
+/* fuel cells, seeded positions — kept clear of sites and home */
+const fuelCells = [];
+let cellGuard = 0;
+while (fuelCells.length < 4 && cellGuard++ < 400) {
+  const cx = 120 + rng() * (W - 240), cy = 90 + rng() * (H - 260);
+  const clear = [...SITES, { x: HOME.x, y: HOME.y }].every(s => dist(cx, cy, s.x, s.y) > 120)
+    && fuelCells.every(c => dist(cx, cy, c.x, c.y) > 90);
+  if (clear) fuelCells.push({ x: cx, y: cy, taken: false, bob: rng() * Math.PI * 2 });
+}
+
+/* ---------------- game state ---------------- */
+function freshState() {
+  return {
+    phase: 'title', // title | play | win | lose | timeout
+    time: 0, elapsed: 0, distance: 0,
+    ship: { x: HOME.x, y: HOME.y - 70, vx: 0, vy: 0, angle: -Math.PI / 2, thrusting: false },
+    fuel: MAX_FUEL, credits: 20, data: 0, scanned: 0,
+    sites: SITES.map(s => ({ ...s, scanned: false, progress: 0 })),
+    cells: fuelCells.map(c => ({ ...c, taken: false })),
+    log: [], particles: [], floats: [], shake: 0,
+    msg: '', msgT: 0, lowFuelWarned: false, rescued: 0,
+    winStats: null, loseReason: '',
+  };
+}
+let G = freshState();
+
+/* ---------------- input ---------------- */
+const keys = {};
+let mouse = { x: W / 2, y: 120, down: false, clickX: null, clickY: null };
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (['arrowup', 'arrowdown', 'arrowleft', 'arrowright', ' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if ((e.key === 'Enter' || e.key === ' ') && G.phase === 'title') startGame();
+  if ((e.key === 'r' || e.key === 'R') && (G.phase === 'win' || G.phase === 'lose' || G.phase === 'timeout')) restart();
+});
+addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousemove', e => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+});
+canvas.addEventListener('mousedown', e => {
+  mouse.down = true;
+  const r = canvas.getBoundingClientRect();
+  mouse.clickX = (e.clientX - r.left) * (W / r.width);
+  mouse.clickY = (e.clientY - r.top) * (H / r.height);
+  if (G.phase === 'title') startGame();
+  else if (G.phase === 'win' || G.phase === 'lose' || G.phase === 'timeout') restart();
+});
+addEventListener('mouseup', () => { mouse.down = false; });
+
+function startGame() {
+  if (G.phase !== 'title') return;
+  G.phase = 'play';
+  addLog('Survey launched from HELIOS GATE. Chart all 7 sites.');
+  beep(440, 0.15, 'triangle', 0.06);
+}
+function restart() {
+  const keepLog = [];
+  G = freshState();
+  G.log = keepLog;
+  G.phase = 'play';
+  addLog('New survey launched. Chart all 7 sites.');
+}
+
+/* ---------------- helpers ---------------- */
+function addLog(text) {
+  G.log.unshift({ t: fmtTime(G.elapsed), text });
+  if (G.log.length > 6) G.log.pop();
+}
+function fmtTime(s) {
+  s = Math.max(0, Math.floor(s));
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+function dist(ax, ay, bx, by) { return Math.hypot(ax - bx, ay - by); }
+function angDiff(a, b) { let d = (a - b) % (Math.PI * 2); if (d > Math.PI) d -= Math.PI * 2; if (d < -Math.PI) d += Math.PI * 2; return d; }
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2, v = (0.3 + rng() * 0.7) * (speed || 90);
+    G.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 0.5 + rng() * 0.6, max: 1.1, color, r: 1.5 + rng() * 2.5 });
+  }
+}
+function floatText(x, y, text, color) { G.floats.push({ x, y, text, color, life: 1.4 }); }
+function nearestUnscanned() {
+  let best = null, bd = Infinity;
+  for (const s of G.sites) if (!s.scanned) {
+    const d = dist(G.ship.x, G.ship.y, s.x, s.y);
+    if (d < bd) { bd = d; best = s; }
+  }
+  return { site: best, d: bd };
+}
+
+/* ---------------- update ---------------- */
+function update(dt) {
+  G.time += dt;
+  if (G.phase !== 'play') {
+    updateFx(dt);
+    return;
+  }
+  G.elapsed += dt;
+  const ship = G.ship;
+
+  // --- steering: keyboard rotate/thrust, or click-to-fly ---
+  let thrust = false;
+  const left = keys['arrowleft'] || keys['a'];
+  const right = keys['arrowright'] || keys['d'];
+  const up = keys['arrowup'] || keys['w'];
+  if (left) ship.angle -= 3.4 * dt;
+  if (right) ship.angle += 3.4 * dt;
+  if (up) thrust = true;
+  if (mouse.down && mouse.clickX !== null) {
+    const d = dist(ship.x, ship.y, mouse.clickX, mouse.clickY);
+    if (d > 26) {
+      const want = Math.atan2(mouse.clickY - ship.y, mouse.clickX - ship.x);
+      const diff = angDiff(want, ship.angle);
+      ship.angle += Math.max(-3.4 * dt, Math.min(3.4 * dt, diff));
+      if (Math.abs(diff) < 0.6) thrust = true;
+    }
+  }
+  // --- autopilot input (screenshot states) ---
+  if (G.auto) {
+    const a = G.auto;
+    if (a.target) {
+      const d = dist(ship.x, ship.y, a.target.x, a.target.y);
+      const speed = Math.hypot(ship.vx, ship.vy);
+      const want = Math.atan2(a.target.y - ship.y, a.target.x - ship.x);
+      const diff = angDiff(want, ship.angle);
+      ship.angle += Math.max(-3.4 * dt, Math.min(3.4 * dt, diff));
+      if (d > a.stopDist) {
+        if (Math.abs(diff) < 0.5) thrust = true;
+      } else if (speed > 60) {
+        // brake: thrust against velocity
+        const bWant = Math.atan2(-ship.vy, -ship.vx);
+        const bDiff = angDiff(bWant, ship.angle);
+        ship.angle += Math.max(-3.4 * dt, Math.min(3.4 * dt, bDiff));
+        if (Math.abs(bDiff) < 0.5) thrust = true;
+      }
+    }
+  }
+
+  // --- thrust physics + fuel ---
+  ship.thrusting = thrust && G.fuel > 0;
+  if (ship.thrusting) {
+    ship.vx += Math.cos(ship.angle) * 170 * dt;
+    ship.vy += Math.sin(ship.angle) * 170 * dt;
+    G.fuel = Math.max(0, G.fuel - 4.5 * dt);
+    // exhaust particles
+    const bx = ship.x - Math.cos(ship.angle) * 16, by = ship.y - Math.sin(ship.angle) * 16;
+    G.particles.push({ x: bx + (rng() - 0.5) * 5, y: by + (rng() - 0.5) * 5, vx: -Math.cos(ship.angle) * 90 + (rng() - 0.5) * 30, vy: -Math.sin(ship.angle) * 90 + (rng() - 0.5) * 30, life: 0.35, max: 0.35, color: rng() < 0.5 ? '#ffb347' : '#7dd7ff', r: 2 + rng() * 2 });
+    if (Math.random() < 0.1) sfx('thrust');
+  } else {
+    G.fuel = Math.max(0, G.fuel - 0.15 * dt);
+  }
+  // drag + speed cap
+  ship.vx *= (1 - 0.35 * dt); ship.vy *= (1 - 0.35 * dt);
+  const sp = Math.hypot(ship.vx, ship.vy);
+  if (sp > 260) { ship.vx *= 260 / sp; ship.vy *= 260 / sp; }
+  const ox = ship.x, oy = ship.y;
+  ship.x += ship.vx * dt; ship.y += ship.vy * dt;
+  G.distance += dist(ox, oy, ship.x, ship.y);
+  // soft walls
+  if (ship.x < 18) { ship.x = 18; ship.vx = Math.abs(ship.vx) * 0.4; }
+  if (ship.x > W - 18) { ship.x = W - 18; ship.vx = -Math.abs(ship.vx) * 0.4; }
+  if (ship.y < 18) { ship.y = 18; ship.vy = Math.abs(ship.vy) * 0.4; }
+  if (ship.y > H - 18) { ship.y = H - 18; ship.vy = -Math.abs(ship.vy) * 0.4; }
+
+  // --- home refuel ---
+  const dHome = dist(ship.x, ship.y, HOME.x, HOME.y);
+  if (dHome < HOME.r + 55) {
+    if (G.fuel < MAX_FUEL) {
+      G.fuel = Math.min(MAX_FUEL, G.fuel + 30 * dt);
+      if (Math.random() < 0.15) G.particles.push({ x: ship.x + (rng() - 0.5) * 24, y: ship.y + (rng() - 0.5) * 24, vx: 0, vy: -20, life: 0.4, max: 0.4, color: '#7dffc4', r: 2 });
+    }
+  }
+  // --- fuel cells ---
+  for (const c of G.cells) {
+    if (c.taken) continue;
+    if (dist(ship.x, ship.y, c.x, c.y) < 30) {
+      c.taken = true; G.fuel = Math.min(MAX_FUEL, G.fuel + 35);
+      floatText(c.x, c.y - 18, '+35 FUEL', '#7dffc4');
+      burst(c.x, c.y, '#7dffc4', 14, 80);
+      G.shake = 5; sfx('pickup');
+      addLog('Fuel cell collected (+35 fuel).');
+    }
+  }
+  // --- scanning ---
+  let scanningSite = null;
+  for (const s of G.sites) {
+    const d = dist(ship.x, ship.y, s.x, s.y);
+    const inRange = d < s.r + SCAN_RANGE;
+    if (s.scanned) { s.progress = 1; continue; }
+    if (inRange && sp < 130) {
+      scanningSite = s;
+      s.progress += dt / SCAN_TIME;
+      if (Math.random() < 0.3) {
+        const a = rng() * Math.PI * 2;
+        G.particles.push({ x: s.x + Math.cos(a) * s.r, y: s.y + Math.sin(a) * s.r, vx: Math.cos(a) * 20, vy: Math.sin(a) * 20, life: 0.5, max: 0.5, color: s.color, r: 1.8 });
+      }
+      if (s.progress >= 1) {
+        s.scanned = true; s.progress = 1;
+        G.scanned++; G.credits += s.reward; G.data += 1;
+        floatText(s.x, s.y - s.r - 16, '+' + s.reward + ' CR', '#ffd76a');
+        floatText(ship.x, ship.y - 26, 'SCAN COMPLETE', s.color);
+        burst(s.x, s.y, s.color, 26, 120);
+        G.shake = 7; sfx('done');
+        addLog(s.name + ' charted — ' + s.flavor);
+        G.msg = s.name + ' DISCOVERED  +' + s.reward + ' CR';
+        G.msgT = 3;
+        if (G.scanned === G.sites.length) {
+          G.phase = 'win';
+          G.winStats = { time: G.elapsed, distance: Math.round(G.distance), credits: G.credits, rescued: G.rescued };
+          sfx('win');
+        }
+      }
+    } else if (!s.scanned) {
+      s.progress = Math.max(0, s.progress - dt * 0.25);
+    }
+  }
+  if (scanningSite && Math.random() < 0.06) sfx('scan');
+  G.scanningSite = scanningSite;
+
+  // --- fuel empty: drift rescue ---
+  if (G.fuel <= 0 && sp < 8 && dHome > HOME.r + 120) {
+    G.rescued++;
+    const cost = Math.min(G.credits, 25);
+    G.credits -= cost;
+    ship.x = HOME.x; ship.y = HOME.y - 70; ship.vx = 0; ship.vy = 0; ship.angle = -Math.PI / 2;
+    G.fuel = 55;
+    addLog('Out of fuel — rescue tug towed you home (-' + cost + ' CR).');
+    G.msg = 'RESCUED BY TUG  -' + cost + ' CR'; G.msgT = 3;
+    sfx('warn');
+  }
+  if (G.fuel < 20 && !G.lowFuelWarned) { G.lowFuelWarned = true; addLog('WARNING: fuel low. Return to HELIOS GATE or find a fuel cell.'); sfx('warn'); }
+  if (G.fuel > 30) G.lowFuelWarned = false;
+
+  // --- mission timer ---
+  if (G.elapsed >= MISSION_LIMIT) {
+    G.phase = 'timeout';
+    G.loseReason = 'Mission clock expired with ' + (G.sites.length - G.scanned) + ' site(s) uncharted.';
+  }
+  if (G.msgT > 0) G.msgT -= dt;
+  updateFx(dt);
+}
+
+function updateFx(dt) {
+  for (const p of G.particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  G.particles = G.particles.filter(p => p.life > 0);
+  for (const f of G.floats) { f.y -= 26 * dt; f.life -= dt; }
+  G.floats = G.floats.filter(f => f.life > 0);
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - 30 * dt);
+}
+
+/* ---------------- drawing ---------------- */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function drawBackground() {
+  // deep space gradient
+  const g = ctx.createRadialGradient(W / 2, H / 2, 80, W / 2, H / 2, 900);
+  g.addColorStop(0, '#0a1030');
+  g.addColorStop(0.55, '#060a20');
+  g.addColorStop(1, '#03040c');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // nebulae
+  for (const n of nebulae) {
+    const ng = ctx.createRadialGradient(n.x, n.y, 0, n.x, n.y, n.r);
+    ng.addColorStop(0, n.c + n.a + ')');
+    ng.addColorStop(1, n.c + '0)');
+    ctx.fillStyle = ng;
+    ctx.fillRect(n.x - n.r, n.y - n.r, n.r * 2, n.r * 2);
+  }
+  // starfield with subtle parallax from ship position
+  const px = (G.ship.x - W / 2) * 0.012, py = (G.ship.y - H / 2) * 0.012;
+  for (const s of stars) {
+    const off = (s.layer + 1) * 0.35;
+    const x = s.x - px * off, y = s.y - py * off;
+    const tw = 0.55 + 0.45 * Math.sin(G.time * s.sp + s.tw);
+    ctx.globalAlpha = tw * (0.5 + s.layer * 0.22);
+    ctx.fillStyle = s.layer === 2 ? '#cfe4ff' : '#ffffff';
+    ctx.beginPath(); ctx.arc(x, y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawSite(s) {
+  const pulse = 1 + 0.04 * Math.sin(G.time * 2 + s.id);
+  const r = s.r * pulse;
+  // atmosphere glow
+  const ag = ctx.createRadialGradient(s.x, s.y, r * 0.6, s.x, s.y, r * 1.7);
+  ag.addColorStop(0, s.color + '30');
+  ag.addColorStop(1, s.color + '00');
+  ctx.fillStyle = ag;
+  ctx.fillRect(s.x - r * 1.8, s.y - r * 1.8, r * 3.6, r * 3.6);
+  // body
+  const bg = ctx.createRadialGradient(s.x - r * 0.35, s.y - r * 0.35, r * 0.1, s.x, s.y, r);
+  bg.addColorStop(0, s.color);
+  bg.addColorStop(0.75, s.dark);
+  bg.addColorStop(1, '#0a0a18');
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(s.x, s.y, r, 0, Math.PI * 2); ctx.fill();
+  // surface detail per kind
+  ctx.save();
+  ctx.beginPath(); ctx.arc(s.x, s.y, r, 0, Math.PI * 2); ctx.clip();
+  if (s.kind === 'GAS GIANT') {
+    for (let i = 0; i < 5; i++) {
+      ctx.fillStyle = i % 2 ? s.dark + 'aa' : '#ffffff22';
+      ctx.fillRect(s.x - r, s.y - r + i * r * 0.38, r * 2, r * 0.14);
+    }
+    ctx.fillStyle = '#ff5a3c88';
+    ctx.beginPath(); ctx.ellipse(s.x + r * 0.3, s.y + r * 0.2, r * 0.28, r * 0.16, 0, 0, Math.PI * 2); ctx.fill();
+  } else if (s.kind === 'LAVA WORLD') {
+    ctx.strokeStyle = '#ffd23c'; ctx.lineWidth = 2.5; ctx.globalAlpha = 0.85;
+    for (let i = 0; i < 4; i++) {
+      ctx.beginPath();
+      ctx.moveTo(s.x - r + i * 8, s.y - r * 0.5 + i * 12);
+      ctx.bezierCurveTo(s.x - r * 0.3, s.y - r * 0.2 + i * 8, s.x + r * 0.2, s.y + r * 0.4 - i * 6, s.x + r * 0.9, s.y + r * 0.1 + i * 4);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  } else if (s.kind === 'ICE WORLD' || s.kind === 'ICE COMET') {
+    ctx.strokeStyle = '#ffffff99'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(s.x - r * 0.7, s.y - r * 0.2); ctx.lineTo(s.x + r * 0.6, s.y + r * 0.3); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s.x - r * 0.2, s.y - r * 0.7); ctx.lineTo(s.x + r * 0.3, s.y + r * 0.5); ctx.stroke();
+    ctx.fillStyle = '#ffffff55';
+    ctx.beginPath(); ctx.arc(s.x - r * 0.3, s.y + r * 0.35, r * 0.16, 0, Math.PI * 2); ctx.fill();
+  } else if (s.kind === 'ASTEROID FIELD') {
+    ctx.fillStyle = '#8a8a9c';
+    for (let i = 0; i < 7; i++) {
+      const a = (i / 7) * Math.PI * 2 + s.id;
+      ctx.beginPath(); ctx.arc(s.x + Math.cos(a) * r * 0.55, s.y + Math.sin(a) * r * 0.55, r * 0.16, 0, Math.PI * 2); ctx.fill();
+    }
+  } else if (s.kind === 'DERELICT STATION') {
+    ctx.strokeStyle = '#e8e0ff'; ctx.lineWidth = 3;
+    ctx.strokeRect(s.x - r * 0.45, s.y - r * 0.18, r * 0.9, r * 0.36);
+    ctx.beginPath(); ctx.moveTo(s.x - r * 0.75, s.y); ctx.lineTo(s.x + r * 0.75, s.y); ctx.stroke();
+    ctx.fillStyle = '#ff5a5a';
+    ctx.beginPath(); ctx.arc(s.x + r * 0.3, s.y - r * 0.1, 3, 0, Math.PI * 2); ctx.fill();
+  } else if (s.kind === 'ALIEN RUIN') {
+    ctx.strokeStyle = '#c8ffe6'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(s.x, s.y, r * 0.5, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s.x, s.y - r * 0.5); ctx.lineTo(s.x, s.y + r * 0.5); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(s.x - r * 0.5, s.y); ctx.lineTo(s.x + r * 0.5, s.y); ctx.stroke();
+  }
+  ctx.restore();
+  // scan ring (unscanned) / checkmark (scanned)
+  if (!s.scanned) {
+    const d = dist(G.ship.x, G.ship.y, s.x, s.y);
+    const inRange = d < s.r + SCAN_RANGE;
+    ctx.strokeStyle = inRange ? '#ffd76a' : s.color + '88';
+    ctx.lineWidth = inRange ? 2.5 : 1.5;
+    ctx.setLineDash([8, 7]);
+    ctx.beginPath(); ctx.arc(s.x, s.y, r + 12 + (inRange ? 2 * Math.sin(G.time * 4) : 0), 0, Math.PI * 2); ctx.stroke();
+    ctx.setLineDash([]);
+    if (s.progress > 0) {
+      ctx.strokeStyle = '#ffd76a'; ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(s.x, s.y, r + 20, -Math.PI / 2, -Math.PI / 2 + s.progress * Math.PI * 2); ctx.stroke();
+      // scan beam
+      ctx.strokeStyle = '#ffd76a66'; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(G.ship.x, G.ship.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+    }
+  } else {
+    ctx.fillStyle = '#7dffc4';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('✓', s.x + r + 8, s.y - r - 6);
+  }
+  // label (hidden on the title screen so it never collides with the card)
+  if (G.phase !== 'title') {
+    ctx.font = 'bold 13px system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    ctx.fillStyle = s.scanned ? '#7dffc4' : '#ffffff';
+    ctx.fillText(s.name, s.x, s.y + r + 26);
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.fillStyle = s.scanned ? '#7dffc488' : '#ffffff88';
+    ctx.fillText(s.scanned ? 'CHARTED' : s.kind, s.x, s.y + r + 42);
+  }
+}
+function drawHome() {
+  const x = HOME.x, y = HOME.y, r = HOME.r;
+  const pulse = 1 + 0.05 * Math.sin(G.time * 2.5);
+  const g = ctx.createRadialGradient(x, y, r * 0.4, x, y, r * 2.1);
+  g.addColorStop(0, '#4da6ff44'); g.addColorStop(1, '#4da6ff00');
+  ctx.fillStyle = g; ctx.fillRect(x - r * 2.2, y - r * 2.2, r * 4.4, r * 4.4);
+  // rotating ring
+  ctx.save();
+  ctx.translate(x, y); ctx.rotate(G.time * 0.5);
+  ctx.strokeStyle = '#8fc4ff'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, 0, r * pulse, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#cfe6ff';
+  for (let i = 0; i < 4; i++) {
+    const a = i * Math.PI / 2;
+    ctx.beginPath(); ctx.arc(Math.cos(a) * r, Math.sin(a) * r, 4, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.restore();
+  // core
+  ctx.fillStyle = '#1c3a66';
+  ctx.beginPath(); ctx.arc(x, y, r * 0.55, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffd76a';
+  ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#8fc4ff88'; ctx.lineWidth = 1.5;
+  ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.arc(x, y, r + 46, 0, Math.PI * 2); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.font = 'bold 13px system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.fillStyle = '#cfe6ff';
+  if (G.phase !== 'title') {
+    ctx.fillText('HELIOS GATE', x, y + r + 26);
+    ctx.font = '11px system-ui, sans-serif';
+    ctx.fillStyle = '#8fc4ffcc';
+    ctx.fillText('HOME · REFUEL', x, y + r + 42);
+  }
+}
+function drawFuelCells() {
+  for (const c of G.cells) {
+    if (c.taken) continue;
+    const bob = Math.sin(G.time * 2 + c.bob) * 4;
+    const y = c.y + bob;
+    const g = ctx.createRadialGradient(c.x, y, 2, c.x, y, 26);
+    g.addColorStop(0, '#7dffc455'); g.addColorStop(1, '#7dffc400');
+    ctx.fillStyle = g; ctx.fillRect(c.x - 26, y - 26, 52, 52);
+    ctx.save();
+    ctx.translate(c.x, y); ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = '#0d3a24'; ctx.strokeStyle = '#7dffc4'; ctx.lineWidth = 2;
+    ctx.fillRect(-9, -9, 18, 18); ctx.strokeRect(-9, -9, 18, 18);
+    ctx.restore();
+    ctx.fillStyle = '#7dffc4';
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('F', c.x, y + 0.5);
+  }
+}
+function drawShip() {
+  const s = G.ship;
+  ctx.save();
+  ctx.translate(s.x, s.y);
+  ctx.rotate(s.angle + Math.PI / 2);
+  // engine glow + flame
+  if (s.thrusting) {
+    const fl = 16 + rng() * 14;
+    const fg = ctx.createLinearGradient(0, 10, 0, 10 + fl + 14);
+    fg.addColorStop(0, '#ffe9a8'); fg.addColorStop(0.5, '#ff9a3c'); fg.addColorStop(1, '#ff5a3c00');
+    ctx.fillStyle = fg;
+    ctx.beginPath(); ctx.moveTo(-6, 10); ctx.lineTo(0, 10 + fl + 12); ctx.lineTo(6, 10); ctx.closePath(); ctx.fill();
+  }
+  const glow = ctx.createRadialGradient(0, 0, 2, 0, 0, 26);
+  glow.addColorStop(0, '#7dd7ff33'); glow.addColorStop(1, '#7dd7ff00');
+  ctx.fillStyle = glow; ctx.fillRect(-26, -26, 52, 52);
+  // hull
+  ctx.fillStyle = '#e8eef7';
+  ctx.strokeStyle = '#7d9bb8'; ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, -17); ctx.lineTo(11, 10); ctx.lineTo(5, 7); ctx.lineTo(0, 11); ctx.lineTo(-5, 7); ctx.lineTo(-11, 10);
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  // cockpit + stripe
+  ctx.fillStyle = '#4da6ff';
+  ctx.beginPath(); ctx.arc(0, -6, 4.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ff7a3c';
+  ctx.fillRect(-8, 2, 16, 2.5);
+  ctx.restore();
+  // click target marker
+  if (mouse.down && G.phase === 'play') {
+    ctx.strokeStyle = '#ffffff88'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(mouse.clickX, mouse.clickY, 10 + 2 * Math.sin(G.time * 6), 0, Math.PI * 2); ctx.stroke();
+  }
+}
+function drawParticles() {
+  for (const p of G.particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = 'bold 14px system-ui, sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const f of G.floats) {
+    ctx.globalAlpha = Math.min(1, f.life);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawHUD() {
+  // top bar
+  ctx.fillStyle = 'rgba(4,8,20,0.72)';
+  rr(0, 0, W, 46, 0); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('STAR CHART', 16, 24);
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = '#8fa8cc';
+  ctx.fillText('VOID SURVEYOR', 118, 25);
+  // fuel gauge
+  const fx = 250, fw = 170;
+  ctx.fillStyle = '#ffffff22';
+  rr(fx, 15, fw, 16, 8); ctx.fill();
+  const fl = Math.max(0, G.fuel / MAX_FUEL);
+  ctx.fillStyle = G.fuel < 20 ? '#ff5a5a' : (G.fuel < 45 ? '#ffb347' : '#7dffc4');
+  if (fl > 0) { rr(fx, 15, fw * fl, 16, 8); ctx.fill(); }
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 12px system-ui, sans-serif';
+  ctx.fillText('FUEL ' + Math.round(G.fuel) + '%', fx + 6, 23);
+  ctx.fillText('◈ ' + G.credits + ' CR', 460, 24);
+  ctx.fillText('⬡ DATA ' + G.data, 560, 24);
+  ctx.fillText('SITES ' + G.scanned + '/' + G.sites.length, 680, 24);
+  ctx.fillText('TIME ' + fmtTime(MISSION_LIMIT - G.elapsed), 800, 24);
+  ctx.fillText('DIST ' + Math.round(G.distance / 100) + 'k km', 920, 24);
+  // compass to nearest unscanned
+  const nu = nearestUnscanned();
+  if (nu.site && G.phase === 'play') {
+    const ang = Math.atan2(nu.site.y - G.ship.y, nu.site.x - G.ship.x);
+    const cx = 1120, cy = 23;
+    ctx.save();
+    ctx.translate(cx, cy); ctx.rotate(ang);
+    ctx.fillStyle = '#ffd76a';
+    ctx.beginPath(); ctx.moveTo(14, 0); ctx.lineTo(-6, -7); ctx.lineTo(-6, 7); ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = 'bold 12px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(Math.round(nu.d / 10) * 10 + 'm', cx + 20, 24);
+  }
+  // discovery log panel (left, below top bar)
+  ctx.fillStyle = 'rgba(4,8,20,0.66)';
+  rr(12, 56, 300, 24 + G.log.length * 20 + 8, 10); ctx.fill();
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 12px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('DISCOVERY LOG', 24, 70);
+  ctx.font = '11.5px system-ui, sans-serif';
+  G.log.forEach((e, i) => {
+    ctx.fillStyle = i === 0 ? '#ffffff' : '#b8c4d8';
+    const txt = e.text.length > 52 ? e.text.slice(0, 52) + '…' : e.text;
+    ctx.fillText('[' + e.t + '] ' + txt, 24, 92 + i * 20);
+  });
+  // minimap (bottom right)
+  const mw = 168, mh = 96, mx = W - mw - 14, my = H - mh - 14;
+  ctx.fillStyle = 'rgba(4,8,20,0.66)';
+  rr(mx, my, mw, mh, 10); ctx.fill();
+  ctx.strokeStyle = '#ffffff22'; ctx.strokeRect(mx, my, mw, mh);
+  const sx = v => mx + 8 + (v / W) * (mw - 16);
+  const sy = v => my + 8 + (v / H) * (mh - 16);
+  for (const s of G.sites) {
+    ctx.fillStyle = s.scanned ? '#7dffc4' : s.color;
+    ctx.beginPath(); ctx.arc(sx(s.x), sy(s.y), s.scanned ? 3 : 3.5, 0, Math.PI * 2); ctx.fill();
+    if (!s.scanned) {
+      ctx.strokeStyle = '#ffd76a';
+      ctx.beginPath(); ctx.arc(sx(s.x), sy(s.y), 5 + 1.5 * Math.sin(G.time * 4), 0, Math.PI * 2); ctx.stroke();
+    }
+  }
+  ctx.fillStyle = '#4da6ff';
+  ctx.beginPath(); ctx.arc(sx(HOME.x), sy(HOME.y), 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(sx(G.ship.x), sy(G.ship.y), 3, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#8fa8cc';
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.fillText('SECTOR MAP', mx + 8, my + mh - 8);
+  // center message (play only — never over the win/lose screens)
+  if (G.msgT > 0 && G.phase === 'play') {
+    ctx.globalAlpha = Math.min(1, G.msgT);
+    ctx.fillStyle = '#ffd76a';
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(G.msg, W / 2, 92);
+    ctx.globalAlpha = 1;
+  }
+  // scan hint
+  if (G.phase === 'play') {
+    const near = G.sites.find(s => !s.scanned && dist(G.ship.x, G.ship.y, s.x, s.y) < s.r + SCAN_RANGE);
+    if (near) {
+      const sp = Math.hypot(G.ship.vx, G.ship.vy);
+      ctx.fillStyle = sp < 130 ? '#7dffc4' : '#ffb347';
+      ctx.font = 'bold 15px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(sp < 130 ? 'SCANNING ' + near.name + ' — ' + Math.round(near.progress * 100) + '%' : 'SLOW DOWN TO SCAN ' + near.name, W / 2, 68);
+    }
+  }
+  // low fuel warning
+  if (G.phase === 'play' && G.fuel < 20) {
+    ctx.fillStyle = Math.sin(G.time * 6) > 0 ? '#ff5a5a' : '#ffb347';
+    ctx.font = 'bold 15px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('⚠ LOW FUEL — RETURN TO HELIOS GATE', W / 2, 92);
+  }
+}
+function drawTitle() {
+  ctx.fillStyle = 'rgba(3,5,14,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 64px system-ui, sans-serif';
+  ctx.fillText('STAR CHART', W / 2, 190);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 34px system-ui, sans-serif';
+  ctx.fillText('V O I D   S U R V E Y O R', W / 2, 240);
+  ctx.fillStyle = '#9fc4e8';
+  ctx.font = '16px system-ui, sans-serif';
+  ctx.fillText('Chart all 7 sites of the sector before the mission clock runs out.', W / 2, 285);
+  // how-to card
+  ctx.fillStyle = 'rgba(8,14,34,0.85)';
+  rr(W / 2 - 330, 320, 660, 210, 14); ctx.fill();
+  ctx.strokeStyle = '#4da6ff55'; ctx.lineWidth = 1.5;
+  rr(W / 2 - 330, 320, 660, 210, 14); ctx.stroke();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.fillText('HOW TO PLAY', W / 2, 348);
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.fillStyle = '#c8d4e8';
+  const lines = [
+    'WASD / Arrow keys — rotate & thrust  ·  Click — fly toward cursor',
+    'Fly close to a site and SLOW DOWN to scan it (hold position).',
+    'Scanning reveals the site, pays credits and logs the discovery.',
+    'Fuel drains as you thrust — refuel at HELIOS GATE or grab fuel cells.',
+    'Out of fuel far from home? A rescue tug tows you back — for a fee.',
+    'Chart all 7 sites to complete the survey. Good hunting, Surveyor.',
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, 378 + i * 24));
+  // start button
+  const pulse = 1 + 0.04 * Math.sin(G.time * 3);
+  ctx.save();
+  ctx.translate(W / 2, 590); ctx.scale(pulse, pulse);
+  ctx.fillStyle = '#ffd76a';
+  rr(-130, -26, 260, 52, 12); ctx.fill();
+  ctx.fillStyle = '#1a1206';
+  ctx.font = 'bold 20px system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('▶  START SURVEY', 0, 1);
+  ctx.restore();
+  ctx.fillStyle = '#8fa8cc';
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.fillText('Press ENTER or click START  ·  Seed ' + SEED, W / 2, 650);
+}
+function drawEnd(win) {
+  ctx.fillStyle = win ? 'rgba(3,14,8,0.72)' : 'rgba(14,4,6,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = win ? '#7dffc4' : '#ff8a7a';
+  ctx.font = 'bold 52px system-ui, sans-serif';
+  ctx.fillText(win ? 'SECTOR FULLY CHARTED' : (G.phase === 'timeout' ? 'MISSION CLOCK EXPIRED' : 'SURVEY FAILED'), W / 2, 200);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '20px system-ui, sans-serif';
+  ctx.fillText(win ? 'Every site in the sector is charted. The star chart is complete.' : G.loseReason, W / 2, 245);
+  // stats card
+  const st = G.winStats || { time: G.elapsed, distance: Math.round(G.distance), credits: G.credits, rescued: G.rescued };
+  ctx.fillStyle = 'rgba(8,14,34,0.9)';
+  rr(W / 2 - 280, 290, 560, 190, 14); ctx.fill();
+  ctx.strokeStyle = '#4da6ff55'; ctx.stroke();
+  ctx.fillStyle = '#ffd76a';
+  ctx.font = 'bold 16px system-ui, sans-serif';
+  ctx.fillText('FINAL SURVEY REPORT', W / 2, 318);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '17px system-ui, sans-serif';
+  const rows = [
+    'Sites charted:  ' + G.scanned + ' / ' + G.sites.length,
+    'Mission time:  ' + fmtTime(st.time),
+    'Distance flown:  ' + Math.round(st.distance / 100) + 'k km',
+    'Credits earned:  ' + st.credits + ' CR',
+    'Rescues needed:  ' + st.rescued,
+  ];
+  rows.forEach((r, i) => ctx.fillText(r, W / 2, 352 + i * 26));
+  ctx.fillStyle = '#8fa8cc';
+  ctx.font = '15px system-ui, sans-serif';
+  ctx.fillText('Press R or click to fly again', W / 2, 540);
+}
+function render() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate((rng() - 0.5) * G.shake, (rng() - 0.5) * G.shake);
+  drawBackground();
+  drawHome();
+  for (const s of G.sites) drawSite(s);
+  drawFuelCells();
+  if (G.phase !== 'title') drawShip();
+  drawParticles();
+  if (G.phase === 'play') drawHUD();
+  else if (G.phase === 'title') { drawHUDLite(); drawTitle(); }
+  else if (G.phase === 'win' || G.phase === 'lose' || G.phase === 'timeout') { drawHUD(); drawEnd(G.phase === 'win'); }
+  ctx.restore();
+}
+function drawHUDLite() {
+  ctx.fillStyle = 'rgba(4,8,20,0.72)';
+  ctx.fillRect(0, 0, W, 46);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 15px system-ui, sans-serif';
+  ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('STAR CHART', 16, 24);
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = '#8fa8cc';
+  ctx.fillText('VOID SURVEYOR', 118, 25);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 12px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('FUEL 100%', 250, 24);
+  ctx.fillText('◈ 20 CR', 460, 24);
+  ctx.fillText('⬡ DATA 0', 560, 24);
+  ctx.fillText('SITES 0/7', 680, 24);
+  ctx.fillText('TIME 10:00', 800, 24);
+}
+
+/* ---------------- screenshot autopilot ---------------- */
+/* Runs the REAL rules forward with synthetic steering, then freezes. */
+function runAutopilot(mode) {
+  G.phase = 'play';
+  addLog('Survey launched from HELIOS GATE. Chart all 7 sites.');
+  const dt = 1 / 60;
+  const site = i => G.sites[i];
+  function refuelIfNeeded() {
+    if (G.fuel > 40) return;
+    G.auto = { target: { x: HOME.x, y: HOME.y - 40 }, stopDist: 40 };
+    let steps = 0;
+    while (G.fuel < 92 && steps++ < 60 * 30) update(dt);
+    G.auto = null;
+  }
+  function flyTo(target, stopDist, maxSteps) {
+    G.auto = { target, stopDist: stopDist || 60 };
+    let steps = 0;
+    while (steps++ < (maxSteps || 60 * 40)) {
+      update(dt);
+      const d = dist(G.ship.x, G.ship.y, target.x, target.y);
+      const sp = Math.hypot(G.ship.vx, G.ship.vy);
+      if (d < (stopDist || 60) + 10 && sp < 70) break;
+      if (G.phase !== 'play') break;
+    }
+    G.auto = null;
+  }
+  function scanSite(i) {
+    const s = site(i);
+    refuelIfNeeded();
+    flyTo(s, s.r + 40, 60 * 45);
+    let steps = 0;
+    while (!s.scanned && steps++ < 60 * 20) {
+      G.auto = { target: s, stopDist: s.r + 30 };
+      update(dt);
+      if (G.phase !== 'play') break;
+    }
+    G.auto = null;
+  }
+  if (mode === 'orbit') {
+    // park in open space beside the gas giant, nose toward it, thrust on
+    const g = site(3);
+    flyTo({ x: g.x + 250, y: g.y - 70 }, 30, 60 * 20);
+    G.ship.angle = Math.atan2(g.y - G.ship.y, g.x - G.ship.x);
+    G.ship.vx = 0; G.ship.vy = 0;
+    G.ship.thrusting = true;
+  } else if (mode === 'scan') {
+    scanSite(0);
+    scanSite(1);
+    // freeze mid-scan of the lava world: reset progress to ~55%
+    const s = site(1);
+    // re-run a partial scan: un-scan it for the freeze frame
+    if (s.scanned) { /* already scanned; simulate a fresh partial scan on site 4 instead */ }
+    const t = site(4);
+    flyTo(t, t.r + 40, 60 * 45);
+    G.auto = { target: t, stopDist: t.r + 30 };
+    let steps = 0;
+    while (t.progress < 0.55 && steps++ < 60 * 10) update(dt);
+    G.auto = null;
+    G.ship.thrusting = false;
+  } else if (mode === 'end') {
+    for (let i = 0; i < G.sites.length; i++) {
+      scanSite(i);
+      if (G.phase !== 'play') break;
+    }
+    // let the win screen settle a few frames
+    for (let i = 0; i < 10; i++) update(dt);
+  }
+  // freeze: stop further simulation for screenshot modes
+  G.frozen = true;
+}
+
+/* ---------------- main loop ---------------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  if (!G.frozen) update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+
+if (SHOT === 'title') {
+  G.phase = 'title';
+  G.frozen = true;
+  render();
+} else if (SHOT === 'orbit' || SHOT === 'scan' || SHOT === 'end') {
+  runAutopilot(SHOT);
+  render();
+} else {
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
